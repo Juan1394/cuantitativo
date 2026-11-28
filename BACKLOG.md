@@ -112,3 +112,15 @@ Items conocidos que no bloquean Fase 1 y se abordan post-Fase 3, cuando haya dat
 - **Motivo:** el patrón "assert user_version == N" ha reaparecido 4 veces en 4 rondas con migración nueva (0006, 0007, 0008, 0009). Cada vez se ha corregido, y cada vez vuelve cuando se añade una migración.
 - **Acción de proceso:** en cada prompt que añada migración, incluir sección "MIGRACIONES AFECTADAS" con la regla explícita: "Ningún test nuevo debe verificar user_version == N. Derivar de list_migrations(). Si necesitas verificar estado intermedio, aplicar solo hasta esa migración y derivar de la lista filtrada."
 - **Fase recomendada:** aplica a todos los prompts futuros con migración (0010+, 0011+, etc.)
+
+## Data quality · cobertura al ~85%
+
+- **Severidad:** BAJA
+- **Cobertura actual:** paths de error no cubiertos
+- **Fase recomendada:** post-Fase 3
+
+## Validation counter · migración 0011 con contador desde cero
+
+- **Severidad:** BAJA
+- **Motivo:** los logs históricos solo registraban rechazos, así que el contador de evaluaciones arranca vacío. La tasa de rechazo será inexacta hasta que haya suficientes días de operación normal.
+- **Fase recomendada:** post-Fase 3
