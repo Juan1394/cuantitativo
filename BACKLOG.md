@@ -124,3 +124,27 @@ Items conocidos que no bloquean Fase 1 y se abordan post-Fase 3, cuando haya dat
 - **Severidad:** BAJA
 - **Motivo:** los logs históricos solo registraban rechazos, así que el contador de evaluaciones arranca vacío. La tasa de rechazo será inexacta hasta que haya suficientes días de operación normal.
 - **Fase recomendada:** post-Fase 3
+
+## Data quality · cobertura al ~85%
+
+- **Severidad:** BAJA
+- **Cobertura actual:** paths de error no cubiertos
+- **Fase recomendada:** post-Fase 3
+
+## Snapshot recorder · cobertura al 91%
+
+- **Severidad:** BAJA
+- **Cobertura actual:** 91% (paths de error no cubiertos)
+- **Fase recomendada:** post-Fase 3
+
+## Validation counter · migración 0011 arranca con contador vacío
+
+- **Severidad:** BAJA
+- **Motivo:** los logs históricos solo registraban rechazos, así que el contador de evaluaciones arranca vacío. La tasa de rechazo será inexacta hasta que haya suficientes días de operación.
+- **Fase recomendada:** post-Fase 3
+
+## Proceso · contradicción arena vs ChatGPT en diagnóstico de FIX 4
+
+- **Severidad:** PROCESO (no técnica)
+- **Motivo:** arena reportó skip_reason=None en Fase 1.5 paso 0; ChatGPT reprodujo skip_reason='no_odds_available'. Arena falló también en diagnóstico, no solo en implementación.
+- **Acción:** en cada diagnóstico reportado por arena, ChatGPT debe reproducir con ejecución antes de actuar.
