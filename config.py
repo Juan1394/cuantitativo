@@ -8,11 +8,11 @@ las únicas rutas permitidas son ``settings.db_paths.bets`` y
 
 import sys
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Annotated, Literal, NamedTuple
 from zoneinfo import available_timezones
 
-from pydantic import ValidationError, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import ValidationError, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -68,6 +68,28 @@ class Settings(BaseSettings):
     backup_dir: Path = PROJECT_ROOT / "backups"
     log_dir: Path = PROJECT_ROOT / "logs"
     models_dir: Path = PROJECT_ROOT / "models"
+    historical_data_dir: Path = Path("data/historical")
+    historical_seasons: Annotated[list[str], NoDecode] = [
+        "2021",
+        "2122",
+        "2223",
+        "2324",
+        "2425",
+    ]
+
+    @field_validator("historical_seasons", mode="before")
+    @classmethod
+    def _split_historical_seasons(cls, value: object) -> object:
+        """Acepta HISTORICAL_SEASONS como lista separada por comas (o lista JSON)."""
+
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                import json
+
+                return json.loads(stripped)
+            return [part.strip() for part in stripped.split(",") if part.strip()]
+        return value
 
     @property
     def db_paths(self) -> DbPaths:

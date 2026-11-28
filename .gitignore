@@ -1,8 +1,13 @@
 .env
-data/
+data/*
+!data/ingest_historical.py
+!data/historical/
+data/historical/*.csv
+!data/historical/README.md
 data/dryrun/
 logs/
 backups/
 models/*.pkl
 __pycache__/
+.coverage
 .pytest_cache/
