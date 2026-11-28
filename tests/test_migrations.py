@@ -39,6 +39,28 @@ EXPECTED_TABLE_NAMES = {
     "historical_results",
 }
 
+# Inventario por NOMBRES (no por cardinalidad hardcodeada): cada índice explícito
+# creado por las migraciones, verificado contra una BD recién migrada.
+EXPECTED_INDEX_NAMES = {
+    "bets_status_idx",
+    "idx_data_quality_logs_created_at",
+    "idx_data_quality_logs_entity",
+    "idx_data_quality_logs_reason_code",
+    "idx_hi_competition_season",
+    "idx_hr_lookup",
+    "idx_hr_season",
+    "idx_hr_teams",
+    "idx_snapshots_event_captured",
+    "idx_snapshots_status",
+    "idx_team_aliases_canonical",
+    "idx_team_aliases_lookup",
+    "idx_team_aliases_status",
+    "index_decision_logs_competition_code_reason_code_created_at_utc",
+    "index_events_kickoff_utc",
+    "index_events_match_status",
+    "index_scheduled_closures_status_scheduled_for_utc",
+}
+
 
 def _table_names(conn: sqlite3.Connection) -> list[str]:
     return [
@@ -75,7 +97,7 @@ def test_bd_vacia_migra_de_0_a_ultima_version(tmp_path):
         assert applied == expected_names
         assert get_current_version(conn) == versions[-1]
         assert set(_table_names(conn)) == EXPECTED_TABLE_NAMES
-        assert len(_index_names(conn)) == 17
+        assert set(_index_names(conn)) == EXPECTED_INDEX_NAMES
     finally:
         conn.close()
 
@@ -90,7 +112,7 @@ def test_aplicar_dos_veces_no_rompe_ni_duplica(tmp_path):
         assert second == []
         assert get_current_version(conn) == list_migrations(MIGRATIONS_DIR)[-1][0]
         assert set(_table_names(conn)) == EXPECTED_TABLE_NAMES
-        assert len(_index_names(conn)) == 17
+        assert set(_index_names(conn)) == EXPECTED_INDEX_NAMES
         assert len(_index_names(conn)) == len(set(_index_names(conn)))
     finally:
         conn.close()
