@@ -66,3 +66,22 @@ El algoritmo de equipos aplica, en orden, una coincidencia exacta por alias conf
 La migración 0008 incluye únicamente 15 aliases confirmados: cinco equipos E0 (Manchester United, Manchester City, Arsenal, Liverpool y Chelsea), cada uno con los tres nombres de origen documentados para football-data.co.uk, football-data.org y The Odds API. El seed es deliberadamente mínimo y no infiere nombres para el resto de los equipos.
 
 `resolve_fixture` solo resuelve un evento cuando ambos equipos están mapeados y existe exactamente un evento local con la competición y un kickoff dentro de ±10 minutos. Esta ronda añade el módulo de normalización, pero no lo integra en `SnapshotRecorder`; esa integración queda para la ronda 1.3.2.
+
+## Integración end-to-end
+
+`tests/test_integration_fase1.py` usa SQLite temporal con las migraciones
+reales, el gestor de presupuesto, la normalización y los validadores de
+calidad. El doble de prueba es el cliente de cuotas.
+
+| Caso | Qué verifica |
+| --- | --- |
+| Fixtures a snapshots | Tres ligas y 18 filas válidas con la misma hora de captura. |
+| Alias pendiente | Un alias fuzzy pendiente produce `team_not_confirmed` y cero filas. |
+| Cuotas caducadas | `last_update` antiguo produce `stale_data` en el resultado y el registro de calidad. |
+| Overround inválido | El resultado indica `no_odds_available` y el registro indica `overround_out_of_bounds`. |
+| Presupuesto agotado | Los planes quedan como `budget_exhausted` sin llamar al proveedor. |
+| Salud de datos | Dos evaluaciones rechazadas en la misma ventana marcan `degraded=True` y conservan sus motivos. |
+| Capturas distintas | Dos ejecuciones producen dos capturas a pesar de compartir el `last_update` del proveedor. |
+| Kickoff pasado | El evento se excluye del plan y se registra `kickoff_in_past`. |
+
+Ejecutar desde la raíz con `python -m pytest tests/test_integration_fase1.py -v`.
