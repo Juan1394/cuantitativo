@@ -19,6 +19,12 @@ from src.radar.the_odds_api import SHARP_BOOKMAKERS, SPORT_KEY_MAP
 logger = logging.getLogger(__name__)
 
 SnapshotStatus = Literal["valid", "gap", "skipped"]
+_ODDS_SKIP_REASONS = {
+    "stale_data": "stale_data",
+    "overround_out_of_bounds": "no_odds_available",
+    "missing_reference_odds": "no_odds_available",
+    "invalid_odds_range": "no_odds_available",
+}
 
 
 @dataclass(frozen=True)
@@ -132,9 +138,9 @@ class SnapshotRecorder:
         with closing(get_connection(self.db_path)) as conn:
             for event in events:
                 validation = validate_event(event, now)
+                event_id = event.get("event_id") if isinstance(event, dict) else None
+                log_validation(conn, "event", event_id, validation, now)
                 if not validation.valid:
-                    event_id = event.get("event_id") if isinstance(event, dict) else None
-                    log_validation(conn, "event", event_id, validation, now)
                     logger.warning(
                         "invalid_event event_id=%s reasons=%s",
                         event_id,
@@ -331,6 +337,7 @@ class SnapshotRecorder:
                                 continue
 
                             event_rows: list[tuple] = []
+                            odds_by_market: dict[tuple[str, str], list[dict]] = defaultdict(list)
                             bookmakers = odds_event.get("bookmakers")
                             if isinstance(bookmakers, list):
                                 for bookmaker in bookmakers:
@@ -351,7 +358,7 @@ class SnapshotRecorder:
                                         outcomes = market.get("outcomes")
                                         if not isinstance(outcomes, list):
                                             continue
-                                        market_captured_at = (
+                                        provider_updated_at = (
                                             market.get("last_update")
                                             or bookmaker.get("last_update")
                                             or captured_at
@@ -373,6 +380,9 @@ class SnapshotRecorder:
                                             )
                                             if selection is None:
                                                 continue
+                                            odds_by_market[("1X2", bookmaker_key)].append(
+                                                {"odds": price, "captured_at_utc": provider_updated_at}
+                                            )
                                             event_rows.append(
                                                 (
                                                     event_id,
@@ -382,59 +392,47 @@ class SnapshotRecorder:
                                                     bookmaker_key,
                                                     "valid",
                                                     None,
-                                                    market_captured_at,
+                                                    captured_at,
                                                 )
                                             )
 
                             if event_rows:
-                                odds_by_market: dict[tuple[str, str], list[dict]] = defaultdict(list)
-                                for row in event_rows:
-                                    # Cada bookmaker aporta su propio mercado 1X2; sumar
-                                    # sus selecciones entre fuentes duplicaría el overround.
-                                    odds_by_market[(row[1], row[4])].append(
-                                        {"odds": row[3], "captured_at_utc": row[7]}
-                                    )
-                                validation_results = [
-                                    (market_name, validate_odds(market_odds, now))
-                                    for (market_name, _source), market_odds in odds_by_market.items()
-                                ]
-                                rejected = [
-                                    (market_name, result)
-                                    for market_name, result in validation_results
-                                    if not result.valid
-                                ]
-                                if rejected:
-                                    for market_name, result in rejected:
-                                        log_validation(
-                                            conn, "odds", event_id, result, now
-                                        )
-                                        if any(code == "stale_data" for code, _ in result.reasons):
-                                            conn.execute(
-                                                insert_sql,
-                                                (
-                                                    event_id,
-                                                    market_name,
-                                                    "ALL",
-                                                    0.0,
-                                                    "system",
-                                                    "gap",
-                                                    "stale_data",
-                                                    captured_at,
-                                                ),
+                                first_reason = None
+                                gap_rows: list[tuple] = []
+                                for (market_name, _source), market_odds in odds_by_market.items():
+                                    validation = validate_odds(market_odds, now)
+                                    log_validation(conn, "odds", event_id, validation, now)
+                                    if validation.valid:
+                                        continue
+                                    if first_reason is None:
+                                        first_reason = validation.reasons[0][0]
+                                    if any(code == "stale_data" for code, _ in validation.reasons):
+                                        gap_rows.append(
+                                            (
+                                                event_id,
+                                                market_name,
+                                                "ALL",
+                                                0.0,
+                                                "system",
+                                                "gap",
+                                                "stale_data",
+                                                captured_at,
                                             )
-                                    reason = (
-                                        "stale_data"
-                                        if any(
-                                            code == "stale_data"
-                                            for _, result in rejected
-                                            for code, _ in result.reasons
                                         )
-                                        else None
-                                    )
+                                if first_reason is not None:
+                                    reason = _ODDS_SKIP_REASONS.get(first_reason)
+                                    if reason is None:
+                                        logger.warning(
+                                            "unmapped odds validation reason=%s event_id=%s",
+                                            first_reason,
+                                            event_id,
+                                        )
+                                        reason = "no_odds_available"
+                                    conn.executemany(insert_sql, gap_rows)
                                     results_by_event[event_id] = SnapshotResult(
                                         event_id=event_id,
                                         status="gap",
-                                        rows_written=1 if reason == "stale_data" else 0,
+                                        rows_written=len(gap_rows),
                                         skip_reason=reason,
                                         error=None,
                                     )

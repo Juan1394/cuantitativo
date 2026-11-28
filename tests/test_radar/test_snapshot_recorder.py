@@ -317,6 +317,108 @@ def test_execute_escribe_filas_valid(recorder_env):
     assert len(rows) == 6
     assert {row["source"] for row in rows} == {"pinnacle", "betfair_ex_eu"}
     assert {row["selection"] for row in rows} == {"HOME", "DRAW", "AWAY"}
+    assert {row["captured_at_utc"] for row in rows} == {NOW.isoformat()}
+
+
+def test_execute_captured_at_es_now_utc_no_last_update(recorder_env, monkeypatch):
+    recorder, _, odds_client, _, events, db_path = recorder_env
+    event = events[0]
+    plans = recorder.plan([event], NOW)
+    payload = _odds_event(event, 1)
+    for minutes, bookmaker in enumerate(payload["bookmakers"], start=1):
+        bookmaker["last_update"] = (NOW - timedelta(minutes=minutes)).isoformat()
+    odds_client.get_odds.return_value = [payload]
+
+    result = recorder.execute(plans, NOW)[0]
+
+    assert result.status == "valid"
+    assert result.rows_written == 6
+    conn = get_connection(db_path)
+    try:
+        captured_times = conn.execute(
+            "SELECT DISTINCT captured_at_utc FROM snapshots WHERE event_id = ?",
+            (event["event_id"],),
+        ).fetchall()
+        assert [row[0] for row in captured_times] == [NOW.isoformat()]
+    finally:
+        conn.close()
+    monkeypatch.setattr(recorder, "_now_utc", lambda: NOW)
+    assert recorder.get_event_status(event["event_id"])["valid"] == 1
+
+
+def test_get_event_status_dos_ejecuciones_cuentan_como_dos_capturas(recorder_env, monkeypatch):
+    recorder, _, odds_client, _, events, db_path = recorder_env
+    event = events[0]
+    plans = recorder.plan([event], NOW)
+    payload = _odds_event(event, 1)
+    for bookmaker in payload["bookmakers"]:
+        bookmaker["last_update"] = (NOW - timedelta(minutes=5)).isoformat()
+    odds_client.get_odds.return_value = [payload]
+    second_time = NOW + timedelta(minutes=1)
+
+    for captured_at in (NOW, second_time):
+        result = recorder.execute(plans, captured_at)[0]
+        assert result.status == "valid"
+        assert result.rows_written == 6
+
+    conn = get_connection(db_path)
+    try:
+        assert len(_valid_rows(conn, event["event_id"])) == 12
+    finally:
+        conn.close()
+    monkeypatch.setattr(recorder, "_now_utc", lambda: second_time)
+    assert recorder.get_event_status(event["event_id"])["valid"] == 2
+
+
+def test_execute_rows_written_incluye_gaps(recorder_env):
+    recorder, _, odds_client, _, events, db_path = recorder_env
+    event = events[0]
+    plans = recorder.plan([event], NOW)
+    payload = _odds_event(event, 1)
+    for bookmaker in payload["bookmakers"]:
+        bookmaker["last_update"] = (NOW - timedelta(minutes=61)).isoformat()
+    odds_client.get_odds.return_value = [payload]
+
+    result = recorder.execute(plans, NOW)[0]
+
+    assert result.status == "gap"
+    assert result.skip_reason == "stale_data"
+    conn = get_connection(db_path)
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM snapshots WHERE event_id = ? AND status = 'gap'",
+            (event["event_id"],),
+        ).fetchone()[0]
+        assert result.rows_written == count == 2
+    finally:
+        conn.close()
+
+
+def test_execute_overround_invalido_marca_skip_reason(recorder_env):
+    recorder, _, odds_client, _, events, db_path = recorder_env
+    event = events[0]
+    plans = recorder.plan([event], NOW)
+    payload = _odds_event(event, 1)
+    for bookmaker in payload["bookmakers"]:
+        for outcome in bookmaker["markets"][0]["outcomes"]:
+            outcome["price"] = 1.9
+    odds_client.get_odds.return_value = [payload]
+
+    result = recorder.execute(plans, NOW)[0]
+
+    assert result.status == "gap"
+    assert result.skip_reason == "no_odds_available"
+    assert result.rows_written == 0
+    conn = get_connection(db_path)
+    try:
+        assert _valid_rows(conn, event["event_id"]) == []
+        assert conn.execute(
+            "SELECT COUNT(*) FROM data_quality_logs "
+            "WHERE entity_id = ? AND reason_code = 'overround_out_of_bounds'",
+            (event["event_id"],),
+        ).fetchone()[0] == 2
+    finally:
+        conn.close()
 
 
 def test_execute_transaccional_por_grupo(recorder_env):

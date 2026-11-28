@@ -4,6 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from src.data_quality import (
     REASON_CODES,
     ValidationResult,
@@ -120,6 +122,50 @@ def test_validate_manual_odds_detecta_typos_sin_autocorregir():
     assert validate_manual_odds(2.0, None).valid
 
 
+def test_validate_manual_odds_typo_2_50_vs_2_05():
+    result = validate_manual_odds(2.50, 2.05)
+
+    assert not result.valid
+    assert any(
+        code == "invalid_manual_odds" and "possible_typo" in message
+        for code, message in result.reasons
+    )
+
+
+def test_validate_decision_below_ev_threshold():
+    result = validate_decision(
+        {"prob": 0.55, "ev": 0.01, "edge_pct": 5, "ev_threshold": 0.02}
+    )
+
+    assert not result.valid
+    assert result.reasons[0][0] == "below_ev_threshold"
+
+
+def test_validate_odds_overround_low():
+    result = validate_odds(_odds([10, 10, 10]), NOW)
+
+    assert not result.valid
+    assert result.reasons[0][0] == "overround_out_of_bounds"
+
+
+@pytest.mark.parametrize(
+    ("validator", "args"),
+    [
+        (validate_event, (_event(home_team=""), NOW)),
+        (validate_odds, (_odds([1.9, 1.9, 1.9]), NOW)),
+        (validate_decision, ({"prob": 1, "ev": 0.03, "edge_pct": 5},)),
+        (validate_manual_odds, (2.50, 2.05)),
+        (validate_reference_odds, ({"source": "pinnacle"},)),
+    ],
+    ids=["event", "odds", "decision", "manual_odds", "reference_odds"],
+)
+def test_validate_event_no_autocorrect_deepcopy(validator, args):
+    before = deepcopy(args)
+
+    assert not validator(*args).valid
+    assert args == before
+
+
 def test_validate_reference_odds_distingue_ausencia_de_estructura_incompleta():
     assert "no_sharp_reference" in {c for c, _ in validate_reference_odds(None).reasons}
     assert "missing_reference_odds" in {
@@ -136,14 +182,8 @@ def test_log_validation_y_get_data_health_cuentan_rechazos(tmp_path):
     conn = get_connection(tmp_path / "health.db")
     try:
         apply_migrations(conn, ROOT / "migrations")
-        for index in range(4):
-            conn.execute(
-                "INSERT INTO events (event_id, competition_code, home_team, away_team, "
-                "kickoff_utc, match_status, created_at_utc, updated_at_utc) "
-                "VALUES (?, 'SP1', 'Home', 'Away', ?, 'scheduled', ?, ?)",
-                (f"health-{index}", (NOW + timedelta(hours=1)).isoformat(),
-                 NOW.isoformat(), NOW.isoformat()),
-            )
+        for index in range(1, 4):
+            log_validation(conn, "event", f"health-{index}", validate_event(_event(), NOW), NOW)
         rejected = validate_event(_event(home_team="", competition_code="XX"), NOW)
         log_validation(conn, "event", "health-0", rejected, NOW)
         conn.commit()
@@ -173,6 +213,33 @@ def test_log_validation_no_escribe_validaciones_validas(tmp_path):
         apply_migrations(conn, ROOT / "migrations")
         log_validation(conn, "event", "evt-1", validate_event(_event(), NOW), NOW)
         assert conn.execute("SELECT count(*) FROM data_quality_logs").fetchone()[0] == 0
+        assert get_data_health(conn, NOW)["total"] == 1
+    finally:
+        conn.close()
+
+
+def test_get_data_health_denominador_filtra_ventana(tmp_path):
+    conn = get_connection(tmp_path / "health_window.db")
+    try:
+        apply_migrations(conn, ROOT / "migrations")
+        accepted = ValidationResult(True, [])
+        rejected = ValidationResult(False, [("insufficient_data", "event_id ausente")])
+        for index in range(10):
+            # La misma entidad puede evaluarse más de una vez.
+            log_validation(conn, "event", "evt-1", rejected if index < 3 else accepted, NOW)
+        for _ in range(90):
+            log_validation(conn, "event", "old", rejected, NOW - timedelta(days=7))
+        cutoff = NOW - timedelta(hours=24)
+        log_validation(conn, "event", "before-cutoff", rejected, cutoff - timedelta(seconds=1))
+        log_validation(conn, "event", "future", rejected, NOW + timedelta(seconds=1))
+
+        health = get_data_health(conn, NOW, window_hours=24)
+
+        assert health["total"] == 10
+        assert health["rejected"] == 3
+        assert health["rejection_rate"] == 0.30
+        assert health["degraded"] is True
+        assert health["reason_counts"] == {"insufficient_data": 3}
     finally:
         conn.close()
 

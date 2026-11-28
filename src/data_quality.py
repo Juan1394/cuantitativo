@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 REASON_CODES = frozenset(
@@ -302,21 +302,29 @@ def log_validation(
     result: ValidationResult,
     now_utc: datetime,
 ) -> None:
-    """Persiste un log por cada razón de rechazo; no registra resultados válidos."""
+    """Cuenta cada evaluación y guarda un log por motivo de rechazo."""
     if entity_type not in _ENTITY_TYPES:
         raise ValueError(f"entity_type no admitido: {entity_type}")
-    if result.valid:
-        return
-
     created_at = _as_utc(now_utc).isoformat()
-    for reason_code, message in result.reasons:
+    reasons = [] if result.valid else result.reasons
+    for reason_code, _ in reasons:
         if reason_code not in REASON_CODES:
             raise ValueError(f"reason_code no permitido: {reason_code}")
-        conn.execute(
+    conn.execute(
+        "INSERT INTO validation_counter (date_utc, total, rejected) VALUES (?, 1, ?) "
+        "ON CONFLICT(date_utc) DO UPDATE SET "
+        "total = total + 1, rejected = rejected + excluded.rejected",
+        (created_at, int(not result.valid)),
+    )
+    if reasons:
+        conn.executemany(
             "INSERT INTO data_quality_logs "
             "(entity_type, entity_id, reason_code, message, created_at_utc) "
             "VALUES (?, ?, ?, ?, ?)",
-            (entity_type, entity_id, reason_code, str(message), created_at),
+            [
+                (entity_type, entity_id, code, str(message), created_at)
+                for code, message in reasons
+            ],
         )
 
 
@@ -325,58 +333,28 @@ def get_data_health(
     now_utc: datetime | None = None,
     window_hours: int = 24,
 ) -> dict[str, Any]:
-    """Devuelve conteos recientes y una tasa de rechazo por entidades evaluadas.
+    """Resume las evaluaciones registradas en una ventana UTC.
 
-    El denominador se obtiene de las tablas de origen correspondientes a los
-    tipos de entidad registrados; cada entidad rechazada cuenta una vez aunque
-    haya producido varios reason codes.
+    Cada llamada a log_validation cuenta una evaluación. Los logs anteriores
+    a la migración 0011 aportan motivos, pero no contadores de evaluaciones.
     """
     now = _as_utc(now_utc or datetime.now(timezone.utc))
-    since = (now.timestamp() - window_hours * 3600)
-    since_utc = datetime.fromtimestamp(since, tz=timezone.utc).isoformat()
+    bounds = ((now - timedelta(hours=window_hours)).isoformat(), now.isoformat())
     rows = conn.execute(
         "SELECT reason_code, COUNT(*) AS count FROM data_quality_logs "
         "WHERE created_at_utc >= ? AND created_at_utc <= ? GROUP BY reason_code",
-        (since_utc, now.isoformat()),
+        bounds,
     ).fetchall()
     reason_counts = {row["reason_code"]: int(row["count"]) for row in rows}
-    log_count_row = conn.execute(
-        "SELECT COUNT(*) FROM data_quality_logs "
-        "WHERE created_at_utc >= ? AND created_at_utc <= ?",
-        (since_utc, now.isoformat()),
+    total, rejected = conn.execute(
+        "SELECT COALESCE(SUM(total), 0), COALESCE(SUM(rejected), 0) "
+        "FROM validation_counter WHERE date_utc >= ? AND date_utc <= ?",
+        bounds,
     ).fetchone()
-    log_count = int(log_count_row[0]) if log_count_row else 0
-    entity_rows = conn.execute(
-        "SELECT COUNT(DISTINCT entity_type || ':' || COALESCE(entity_id, rowid)) "
-        "FROM data_quality_logs WHERE created_at_utc >= ? AND created_at_utc <= ?",
-        (since_utc, now.isoformat()),
-    ).fetchone()
-    rejected = int(entity_rows[0]) if entity_rows else 0
-    logged_types = {
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT entity_type FROM data_quality_logs "
-            "WHERE created_at_utc >= ? AND created_at_utc <= ?",
-            (since_utc, now.isoformat()),
-        ).fetchall()
-    }
-    source_tables = {
-        "event": ("events",),
-        "odds": ("snapshots",),
-        "decision": ("decision_logs",),
-        "manual_odds": ("manual_odds",),
-        "reference_odds": ("reference_odds",),
-    }
-    total = 0
-    for entity_type in logged_types:
-        for table_name in source_tables.get(entity_type, ()):
-            count_row = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
-            total += int(count_row[0]) if count_row else 0
-    total = max(total, rejected)
     rejection_rate = (rejected / total) if total else 0.0
     return {
         "total": total,
-        "total_logs": log_count,
+        "total_logs": sum(reason_counts.values()),
         "rejected": rejected,
         "rejection_rate": rejection_rate,
         "reason_counts": reason_counts,

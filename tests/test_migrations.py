@@ -34,6 +34,7 @@ EXPECTED_TABLE_NAMES = {
     "rate_limit_budget",
     "team_aliases",
     "data_quality_logs",
+    "validation_counter",
 }
 
 
@@ -72,7 +73,6 @@ def test_bd_vacia_migra_de_0_a_ultima_version(tmp_path):
         assert applied == expected_names
         assert get_current_version(conn) == versions[-1]
         assert set(_table_names(conn)) == EXPECTED_TABLE_NAMES
-        assert len(_table_names(conn)) == 21
         assert len(_index_names(conn)) == 13
     finally:
         conn.close()
@@ -88,7 +88,6 @@ def test_aplicar_dos_veces_no_rompe_ni_duplica(tmp_path):
         assert second == []
         assert get_current_version(conn) == list_migrations(MIGRATIONS_DIR)[-1][0]
         assert set(_table_names(conn)) == EXPECTED_TABLE_NAMES
-        assert len(_table_names(conn)) == 21
         assert len(_index_names(conn)) == 13
         assert len(_index_names(conn)) == len(set(_index_names(conn)))
     finally:
@@ -838,12 +837,15 @@ def test_0009_preserva_datos_existentes(tmp_path):
         conn.close()
 
 
-def test_0010_data_quality_logs_preserva_snapshots_y_agrega_stale_data(tmp_path):
+def test_0010_preserva_decision_explanation_fk(tmp_path):
+    migration_name = "0010_data_quality_logs.sql"
+    migrations = list_migrations(MIGRATIONS_DIR)
+    migration_version = next(v for v, path in migrations if path.name == migration_name)
     prior_migrations_dir = tmp_path / "migrations_before_data_quality"
     prior_migrations_dir.mkdir()
-    prior_migrations = list_migrations(MIGRATIONS_DIR)[:-1]
-    for _version, path in prior_migrations:
-        shutil.copy2(path, prior_migrations_dir / path.name)
+    for version, path in migrations:
+        if version < migration_version:
+            shutil.copy2(path, prior_migrations_dir / path.name)
 
     conn = get_connection(tmp_path / "data_quality_migration.db")
     try:
@@ -854,20 +856,45 @@ def test_0010_data_quality_logs_preserva_snapshots_y_agrega_stale_data(tmp_path)
             "VALUES ('event-0010', 'SP1', 'Home', 'Away', '2030-01-01T12:00:00Z', "
             "'scheduled', '2029-12-01T00:00:00Z', '2029-12-01T00:00:00Z')"
         )
-        conn.execute(
+        snapshot_id = conn.execute(
             "INSERT INTO snapshots (event_id, market, selection, odds, source, status, "
             "skip_reason, captured_at_utc) VALUES ('event-0010', '1X2', 'HOME', 2.1, "
             "'pinnacle', 'valid', NULL, '2029-12-31T12:00:00Z')"
+        ).lastrowid
+        model_version_id = conn.execute(
+            "INSERT INTO model_versions (competition_code, train_until_utc, matches_count, "
+            "hyperparams_json, created_at_utc) VALUES ('SP1', '2029-12-01T00:00:00Z', "
+            "10, '{}', '2029-12-01T00:00:00Z')"
+        ).lastrowid
+        bet_id = conn.execute(
+            "INSERT INTO bets (event_id, market, selection, manual_odds, stake, ev, "
+            "model_probability, status, idempotency_key, created_at_utc) "
+            "VALUES ('event-0010', '1X2', 'HOME', 2.0, 10.0, 0.05, 0.55, "
+            "'open', 'test-key-0010', '2029-12-31T12:00:00Z')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO decision_explanation (bet_id, model_version_id, "
+            "decision_rules_version, sharp_odds_used, sharp_source, snapshot_id_used, "
+            "devig_method, model_probability, implied_probability, ev, edge_pct, "
+            "decision, reasons_json) VALUES (?, ?, 'v1', 2.1, 'pinnacle', ?, "
+            "'multiplicative', 0.55, 0.5, 0.05, 5.0, 'bet', '{}')",
+            (bet_id, model_version_id, snapshot_id),
         )
         conn.commit()
         before = [tuple(row) for row in conn.execute("SELECT * FROM snapshots")]
 
-        applied = apply_migrations(conn, MIGRATIONS_DIR)
+        shutil.copy2(MIGRATIONS_DIR / migration_name, prior_migrations_dir)
+        applied = apply_migrations(conn, prior_migrations_dir)
 
-        assert "0010_data_quality_logs.sql" in applied
-        expected_final = max(v for v, _ in list_migrations(MIGRATIONS_DIR))
+        assert applied == [migration_name]
+        expected_final = max(v for v, _ in list_migrations(prior_migrations_dir))
         assert get_current_version(conn) == expected_final
         assert [tuple(row) for row in conn.execute("SELECT * FROM snapshots")] == before
+        assert conn.execute(
+            "SELECT snapshot_id_used FROM decision_explanation WHERE bet_id = ?",
+            (bet_id,),
+        ).fetchone()[0] == snapshot_id
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         conn.execute(
             "INSERT INTO snapshots (event_id, market, selection, odds, source, status, "
