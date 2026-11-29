@@ -73,3 +73,33 @@ def test_rutas_de_base_de_datos_son_absolutas_desde_otro_cwd(
 
     assert settings.db_paths.bets.is_absolute()
     assert settings.db_paths.bets == PROJECT_ROOT / "data" / "bets.db"
+
+
+def test_historical_seasons_default_cinco(monkeypatch):
+    monkeypatch.delenv("HISTORICAL_SEASONS", raising=False)
+    monkeypatch.delenv("HISTORICAL_DATA_DIR", raising=False)
+    _, Settings = _settings_class(monkeypatch)
+
+    settings = Settings(
+        _env_file=None,
+        api_football_key="test-football",
+        football_data_org_key="test-data-org",
+        sharp_odds_api_key="test-sharp",
+    )
+
+    assert settings.historical_seasons == ["2021", "2122", "2223", "2324", "2425"]
+    assert settings.historical_data_dir.as_posix() == "data/historical"
+
+
+def test_historical_seasons_from_env_comma_separated(monkeypatch):
+    monkeypatch.setenv("HISTORICAL_SEASONS", "2021,2122,2223,2324,2425")
+    _, Settings = _settings_class(monkeypatch)
+
+    settings = Settings(
+        _env_file=None,
+        api_football_key="test-football",
+        football_data_org_key="test-data-org",
+        sharp_odds_api_key="test-sharp",
+    )
+
+    assert settings.historical_seasons == ["2021", "2122", "2223", "2324", "2425"]

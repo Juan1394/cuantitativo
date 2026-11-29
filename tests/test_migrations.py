@@ -35,6 +35,30 @@ EXPECTED_TABLE_NAMES = {
     "team_aliases",
     "data_quality_logs",
     "validation_counter",
+    "historical_imports",
+    "historical_results",
+}
+
+# Inventario por NOMBRES (no por cardinalidad hardcodeada): cada índice explícito
+# creado por las migraciones, verificado contra una BD recién migrada.
+EXPECTED_INDEX_NAMES = {
+    "bets_status_idx",
+    "idx_data_quality_logs_created_at",
+    "idx_data_quality_logs_entity",
+    "idx_data_quality_logs_reason_code",
+    "idx_hi_competition_season",
+    "idx_hr_lookup",
+    "idx_hr_season",
+    "idx_hr_teams",
+    "idx_snapshots_event_captured",
+    "idx_snapshots_status",
+    "idx_team_aliases_canonical",
+    "idx_team_aliases_lookup",
+    "idx_team_aliases_status",
+    "index_decision_logs_competition_code_reason_code_created_at_utc",
+    "index_events_kickoff_utc",
+    "index_events_match_status",
+    "index_scheduled_closures_status_scheduled_for_utc",
 }
 
 
@@ -73,7 +97,7 @@ def test_bd_vacia_migra_de_0_a_ultima_version(tmp_path):
         assert applied == expected_names
         assert get_current_version(conn) == versions[-1]
         assert set(_table_names(conn)) == EXPECTED_TABLE_NAMES
-        assert len(_index_names(conn)) == 13
+        assert set(_index_names(conn)) == EXPECTED_INDEX_NAMES
     finally:
         conn.close()
 
@@ -88,7 +112,7 @@ def test_aplicar_dos_veces_no_rompe_ni_duplica(tmp_path):
         assert second == []
         assert get_current_version(conn) == list_migrations(MIGRATIONS_DIR)[-1][0]
         assert set(_table_names(conn)) == EXPECTED_TABLE_NAMES
-        assert len(_index_names(conn)) == 13
+        assert set(_index_names(conn)) == EXPECTED_INDEX_NAMES
         assert len(_index_names(conn)) == len(set(_index_names(conn)))
     finally:
         conn.close()
@@ -936,5 +960,115 @@ def test_0010_preserva_decision_explanation_fk(tmp_path):
                 )
             }
         )
+    finally:
+        conn.close()
+
+
+def _insert_historical_result(conn: sqlite3.Connection, **overrides):
+    row = {
+        "competition_code": "SP1",
+        "season": "2122",
+        "match_date_utc": "2022-08-13T00:00:00+00:00",
+        "home_team": "Real Madrid",
+        "away_team": "Celta Vigo",
+        "home_goals": 2,
+        "away_goals": 1,
+        "result": "H",
+        "odds_open_home": 1.30,
+        "odds_open_draw": 5.50,
+        "odds_open_away": 8.50,
+        "odds_close_home": 1.25,
+        "odds_close_draw": 5.80,
+        "odds_close_away": 9.50,
+        "odds_open_available_at_utc": "2022-08-13T00:00:00+00:00",
+        "odds_close_available_at_utc": "2022-08-13T00:00:00+00:00",
+        "closing_source": "pinnacle",
+        "source_file": "SP1_2122.csv",
+        "imported_at_utc": "2026-11-28T00:00:00+00:00",
+    }
+    row.update(overrides)
+    conn.execute(
+        "INSERT INTO historical_results ("
+        " competition_code, season, match_date_utc, home_team, away_team,"
+        " home_goals, away_goals, result,"
+        " odds_open_home, odds_open_draw, odds_open_away,"
+        " odds_close_home, odds_close_draw, odds_close_away,"
+        " odds_open_available_at_utc, odds_close_available_at_utc,"
+        " closing_source, source_file, imported_at_utc"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        tuple(row.values()),
+    )
+
+
+def test_0012_crea_tablas_historicas(tmp_path):
+    conn = get_connection(tmp_path / "historico.db")
+    try:
+        apply_migrations(conn, MIGRATIONS_DIR)
+        tables = set(_table_names(conn))
+        assert {"historical_imports", "historical_results"}.issubset(tables)
+
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master"
+                " WHERE type='index'"
+                " AND tbl_name IN ('historical_imports', 'historical_results')"
+            )
+        }
+        assert {
+            "idx_hi_competition_season",
+            "idx_hr_lookup",
+            "idx_hr_teams",
+            "idx_hr_season",
+        }.issubset(indexes)
+
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_historical_result(conn, odds_open_home=0.5)
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_historical_result(
+                conn,
+                competition_code="E0",
+                home_team="Liverpool",
+                closing_source="betfair",
+            )
+        version = max(v for v, _ in list_migrations(MIGRATIONS_DIR))
+        assert get_current_version(conn) == version
+    finally:
+        conn.close()
+
+
+def test_0012_rechaza_goles_negativos(tmp_path):
+    conn = get_connection(tmp_path / "goles_negativos.db")
+    try:
+        apply_migrations(conn, MIGRATIONS_DIR)
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_historical_result(conn, home_goals=-1)
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_historical_result(conn, away_goals=-1)
+    finally:
+        conn.close()
+
+
+def test_0012_rechaza_result_invalido(tmp_path):
+    conn = get_connection(tmp_path / "resultado_invalido.db")
+    try:
+        apply_migrations(conn, MIGRATIONS_DIR)
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_historical_result(conn, result="X")
+    finally:
+        conn.close()
+
+
+def test_0012_unique_por_partido(tmp_path):
+    conn = get_connection(tmp_path / "partido_unico.db")
+    try:
+        apply_migrations(conn, MIGRATIONS_DIR)
+        _insert_historical_result(conn)
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_historical_result(conn)
+        count = conn.execute(
+            "SELECT COUNT(*) FROM historical_results"
+        ).fetchone()[0]
+        assert count == 1
     finally:
         conn.close()
